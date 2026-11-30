@@ -1,9 +1,19 @@
+
 """
 StickyMind — Flask Backend
-Notes API, SQLite, reminders, PWA and Web Push
+
+Supports:
+- Neon PostgreSQL on Vercel
+- SQLite on Render/local development
+- Notes CRUD API
+- Web Push notifications
+- Protected external cron endpoint
+- Background scheduler only for non-serverless deployments
 """
 
+import hmac
 import json
+import logging
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -11,7 +21,6 @@ from datetime import datetime
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
-from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask, jsonify, render_template, request, send_from_directory
 from pywebpush import WebPushException, webpush
 
@@ -21,37 +30,95 @@ from config import Config
 app = Flask(__name__)
 app.config.from_object(Config)
 
+logging.basicConfig(level=logging.INFO)
+
+USE_POSTGRES = bool(app.config.get("DATABASE_URL"))
+
 
 # ============================================================
 # DATABASE
 # ============================================================
 
+def execute(conn, sql, params=()):
+    """
+    Execute SQL using the correct placeholder format.
+
+    SQLite uses ? placeholders.
+    PostgreSQL uses %s placeholders.
+    """
+
+    if USE_POSTGRES:
+        sql = sql.replace("?", "%s")
+
+    return conn.execute(sql, params)
+
+
 @contextmanager
 def get_db():
-    db_path = app.config["DATABASE"]
-    db_dir = os.path.dirname(db_path)
+    """
+    Open a fresh database connection for each operation.
 
-    if db_dir:
-        os.makedirs(db_dir, exist_ok=True)
+    Vercel uses Neon PostgreSQL.
+    Render and local development use SQLite.
+    """
 
-    conn = sqlite3.connect(db_path, timeout=20)
-    conn.row_factory = sqlite3.Row
+    if USE_POSTGRES:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        database_url = app.config["DATABASE_URL"]
+
+        if database_url.startswith("postgres://"):
+            database_url = database_url.replace(
+                "postgres://",
+                "postgresql://",
+                1
+            )
+
+        conn = psycopg.connect(
+            database_url,
+            row_factory=dict_row,
+            connect_timeout=10
+        )
+
+    else:
+        db_path = app.config["DATABASE"]
+        db_dir = os.path.dirname(db_path)
+
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
+
+        conn = sqlite3.connect(
+            db_path,
+            timeout=20
+        )
+        conn.row_factory = sqlite3.Row
 
     try:
         yield conn
         conn.commit()
+
     except Exception:
         conn.rollback()
         raise
+
     finally:
         conn.close()
 
 
 def init_db():
+    """Create database tables if they do not already exist."""
+
+    if USE_POSTGRES:
+        id_column = "BIGSERIAL PRIMARY KEY"
+    else:
+        id_column = "INTEGER PRIMARY KEY AUTOINCREMENT"
+
     with get_db() as conn:
-        conn.executescript("""
+
+        execute(conn, f"""
             CREATE TABLE IF NOT EXISTS notes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_column},
                 title TEXT NOT NULL DEFAULT '',
                 content TEXT NOT NULL DEFAULT '',
                 category TEXT NOT NULL DEFAULT 'Personal',
@@ -61,18 +128,21 @@ def init_db():
                 reminder_sent INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
-            );
+            )
+        """)
 
+        execute(conn, f"""
             CREATE TABLE IF NOT EXISTS push_subscriptions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_column},
                 endpoint TEXT UNIQUE NOT NULL,
                 p256dh TEXT NOT NULL,
                 auth TEXT NOT NULL,
                 created_at TEXT NOT NULL
-            );
+            )
         """)
 
 
+# Initialize tables when the application starts.
 init_db()
 
 
@@ -80,8 +150,19 @@ init_db()
 # CONSTANTS AND HELPERS
 # ============================================================
 
-VALID_COLORS = {"yellow", "pink", "blue", "green", "purple"}
-VALID_CATEGORIES = {"Study", "Work", "Personal"}
+VALID_COLORS = {
+    "yellow",
+    "pink",
+    "blue",
+    "green",
+    "purple"
+}
+
+VALID_CATEGORIES = {
+    "Study",
+    "Work",
+    "Personal"
+}
 
 
 def now_iso():
@@ -97,12 +178,13 @@ def normalize_datetime(value):
     try:
         value = str(value).replace("Z", "+00:00")
         dt = datetime.fromisoformat(value)
-        tz = ZoneInfo(app.config["TIMEZONE"])
+
+        timezone = ZoneInfo(app.config["TIMEZONE"])
 
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=tz)
+            dt = dt.replace(tzinfo=timezone)
         else:
-            dt = dt.astimezone(tz)
+            dt = dt.astimezone(timezone)
 
         return dt.isoformat()
 
@@ -112,8 +194,10 @@ def normalize_datetime(value):
 
 def row_to_note(row):
     note = dict(row)
+
     note["pinned"] = bool(note["pinned"])
     note["reminder_sent"] = bool(note["reminder_sent"])
+
     return note
 
 
@@ -126,10 +210,7 @@ def get_json_data():
 
 
 def validate_note_data(data, partial=False):
-    """
-    Validate incoming note fields.
-    Returns (clean_data, error_message).
-    """
+    """Validate incoming note data."""
 
     allowed = {
         "title",
@@ -138,13 +219,15 @@ def validate_note_data(data, partial=False):
         "color",
         "pinned",
         "reminder_at",
-        "reminder_sent",   # <-- added: lets client mark reminders as fired
+        "reminder_sent"
     }
 
     if not isinstance(data, dict):
         return None, "Invalid JSON data"
 
-    if not partial and not any(key in data for key in ("title", "content")):
+    if not partial and not any(
+        key in data for key in ("title", "content")
+    ):
         return None, "Add a title or some content"
 
     clean = {}
@@ -184,14 +267,17 @@ def validate_note_data(data, partial=False):
     if "pinned" in data:
         clean["pinned"] = 1 if bool(data["pinned"]) else 0
 
-    if "reminder_sent" in data:                      # <-- added
-        clean["reminder_sent"] = 1 if bool(data["reminder_sent"]) else 0
+    if "reminder_sent" in data:
+        clean["reminder_sent"] = (
+            1 if bool(data["reminder_sent"]) else 0
+        )
 
     if "reminder_at" in data:
         value = data["reminder_at"]
 
         if value in (None, ""):
             clean["reminder_at"] = None
+
         else:
             normalized = normalize_datetime(value)
 
@@ -221,7 +307,8 @@ def index():
 def health():
     return jsonify({
         "status": "ok",
-        "app": "StickyMind"
+        "app": "StickyMind",
+        "database": "postgresql" if USE_POSTGRES else "sqlite"
     })
 
 
@@ -240,18 +327,22 @@ def service_worker():
 
 @app.route("/api/notes", methods=["GET"])
 def get_notes():
+
     with get_db() as conn:
-        rows = conn.execute("""
+        rows = execute(conn, """
             SELECT *
             FROM notes
             ORDER BY pinned DESC, updated_at DESC, id DESC
         """).fetchall()
 
-    return jsonify([row_to_note(row) for row in rows])
+    return jsonify([
+        row_to_note(row) for row in rows
+    ])
 
 
 @app.route("/api/notes", methods=["POST"])
 def create_note():
+
     data = get_json_data()
     clean, error = validate_note_data(data)
 
@@ -267,7 +358,8 @@ def create_note():
     timestamp = now_iso()
 
     with get_db() as conn:
-        cursor = conn.execute("""
+
+        cursor = execute(conn, """
             INSERT INTO notes (
                 title,
                 content,
@@ -280,6 +372,7 @@ def create_note():
                 updated_at
             )
             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+            RETURNING id
         """, (
             title,
             content,
@@ -288,21 +381,23 @@ def create_note():
             clean.get("pinned", 0),
             clean.get("reminder_at"),
             timestamp,
-            timestamp,
+            timestamp
         ))
 
-        note_id = cursor.lastrowid
+        note_id = cursor.fetchone()["id"]
 
-        row = conn.execute(
-            "SELECT * FROM notes WHERE id = ?",
-            (note_id,)
-        ).fetchone()
+        row = execute(conn, """
+            SELECT *
+            FROM notes
+            WHERE id = ?
+        """, (note_id,)).fetchone()
 
     return jsonify(row_to_note(row)), 201
 
 
 @app.route("/api/notes/<int:note_id>", methods=["PUT"])
 def update_note(note_id):
+
     data = get_json_data()
     clean, error = validate_note_data(data, partial=True)
 
@@ -313,10 +408,12 @@ def update_note(note_id):
         return error_response("No fields provided to update")
 
     with get_db() as conn:
-        existing = conn.execute(
-            "SELECT * FROM notes WHERE id = ?",
-            (note_id,)
-        ).fetchone()
+
+        existing = execute(conn, """
+            SELECT *
+            FROM notes
+            WHERE id = ?
+        """, (note_id,)).fetchone()
 
         if existing is None:
             return error_response("Note not found", 404)
@@ -328,7 +425,7 @@ def update_note(note_id):
             updates.append(f"{field} = ?")
             values.append(value)
 
-        # Reset reminder status if the reminder time changes.
+        # Reset reminder status when its time changes.
         if "reminder_at" in clean:
             if clean["reminder_at"] != existing["reminder_at"]:
                 updates.append("reminder_sent = 0")
@@ -337,26 +434,29 @@ def update_note(note_id):
         values.append(now_iso())
         values.append(note_id)
 
-        conn.execute(
-            f"UPDATE notes SET {', '.join(updates)} WHERE id = ?",
-            values
-        )
+        execute(conn, f"""
+            UPDATE notes
+            SET {", ".join(updates)}
+            WHERE id = ?
+        """, values)
 
-        row = conn.execute(
-            "SELECT * FROM notes WHERE id = ?",
-            (note_id,)
-        ).fetchone()
+        row = execute(conn, """
+            SELECT *
+            FROM notes
+            WHERE id = ?
+        """, (note_id,)).fetchone()
 
     return jsonify(row_to_note(row))
 
 
 @app.route("/api/notes/<int:note_id>", methods=["DELETE"])
 def delete_note(note_id):
+
     with get_db() as conn:
-        cursor = conn.execute(
-            "DELETE FROM notes WHERE id = ?",
-            (note_id,)
-        )
+        cursor = execute(conn, """
+            DELETE FROM notes
+            WHERE id = ?
+        """, (note_id,))
 
         if cursor.rowcount == 0:
             return error_response("Note not found", 404)
@@ -373,7 +473,8 @@ def delete_note(note_id):
 
 @app.route("/api/vapid-public-key", methods=["GET"])
 def vapid_public_key():
-    key_content = os.environ.get("VAPID_PUBLIC_KEY_CONTENT")
+
+    key_content = app.config.get("VAPID_PUBLIC_KEY_CONTENT")
 
     if key_content:
         return jsonify({
@@ -402,6 +503,7 @@ def vapid_public_key():
 
 @app.route("/api/push/subscribe", methods=["POST"])
 def push_subscribe():
+
     data = get_json_data()
     subscription = data.get("subscription") or {}
 
@@ -412,17 +514,21 @@ def push_subscribe():
     auth = keys.get("auth")
 
     if not endpoint or not p256dh or not auth:
-        return error_response("Invalid push subscription", 400)
+        return error_response("Invalid push subscription")
 
     with get_db() as conn:
-        conn.execute("""
-            INSERT OR REPLACE INTO push_subscriptions (
+        execute(conn, """
+            INSERT INTO push_subscriptions (
                 endpoint,
                 p256dh,
                 auth,
                 created_at
             )
             VALUES (?, ?, ?, ?)
+            ON CONFLICT(endpoint) DO UPDATE SET
+                p256dh = excluded.p256dh,
+                auth = excluded.auth,
+                created_at = excluded.created_at
         """, (
             endpoint,
             p256dh,
@@ -435,19 +541,23 @@ def push_subscribe():
 
 @app.route("/api/push/unsubscribe", methods=["POST"])
 def push_unsubscribe():
+
     data = get_json_data()
     subscription = data.get("subscription") or {}
 
-    endpoint = subscription.get("endpoint") or data.get("endpoint")
+    endpoint = (
+        subscription.get("endpoint")
+        or data.get("endpoint")
+    )
 
     if not endpoint:
         return error_response("Missing subscription endpoint")
 
     with get_db() as conn:
-        conn.execute(
-            "DELETE FROM push_subscriptions WHERE endpoint = ?",
-            (endpoint,)
-        )
+        execute(conn, """
+            DELETE FROM push_subscriptions
+            WHERE endpoint = ?
+        """, (endpoint,))
 
     return jsonify({"ok": True})
 
@@ -457,7 +567,8 @@ def push_unsubscribe():
 # ============================================================
 
 def send_push_to_all(payload):
-    private_key = os.environ.get("VAPID_PRIVATE_KEY_CONTENT")
+
+    private_key = app.config.get("VAPID_PRIVATE_KEY_CONTENT")
 
     if not private_key:
         private_path = app.config["VAPID_PRIVATE_KEY"]
@@ -470,13 +581,14 @@ def send_push_to_all(payload):
         app.logger.error("VAPID private key is missing")
         return 0
 
-    # Supports environment variables containing literal \n.
+    # Support environment variables containing literal \n.
     private_key = private_key.replace("\\n", "\n")
 
     with get_db() as conn:
-        subscriptions = conn.execute(
-            "SELECT * FROM push_subscriptions"
-        ).fetchall()
+        subscriptions = execute(conn, """
+            SELECT *
+            FROM push_subscriptions
+        """).fetchall()
 
     if not subscriptions:
         app.logger.info("No push subscriptions are registered")
@@ -486,6 +598,7 @@ def send_push_to_all(payload):
     expired = []
 
     for sub in subscriptions:
+
         subscription_info = {
             "endpoint": sub["endpoint"],
             "keys": {
@@ -512,6 +625,7 @@ def send_push_to_all(payload):
             sent += 1
 
         except WebPushException as error:
+
             response = getattr(error, "response", None)
             status = getattr(response, "status_code", None)
 
@@ -524,34 +638,42 @@ def send_push_to_all(payload):
             if status in (404, 410):
                 expired.append(sub["endpoint"])
 
+        except Exception:
+            app.logger.exception("Unexpected push delivery error")
+
     if expired:
         with get_db() as conn:
             for endpoint in expired:
-                conn.execute(
-                    "DELETE FROM push_subscriptions WHERE endpoint = ?",
-                    (endpoint,)
-                )
+                execute(conn, """
+                    DELETE FROM push_subscriptions
+                    WHERE endpoint = ?
+                """, (endpoint,))
 
     return sent
 
 
 # ============================================================
-# REMINDER SCHEDULER
+# REMINDER CHECKER
 # ============================================================
 
 def check_reminders():
+
     timezone = ZoneInfo(app.config["TIMEZONE"])
     current_time = datetime.now(timezone)
 
     with get_db() as conn:
-        rows = conn.execute("""
+        rows = execute(conn, """
             SELECT *
             FROM notes
             WHERE reminder_at IS NOT NULL
             AND reminder_sent = 0
         """).fetchall()
 
+    due_count = 0
+    sent_count = 0
+
     for row in rows:
+
         note = dict(row)
 
         try:
@@ -560,10 +682,14 @@ def check_reminders():
             )
 
             if reminder_time.tzinfo is None:
-                reminder_time = reminder_time.replace(tzinfo=timezone)
+                reminder_time = reminder_time.replace(
+                    tzinfo=timezone
+                )
 
             if reminder_time > current_time:
                 continue
+
+            due_count += 1
 
             body = (note["content"] or "").strip()
 
@@ -573,17 +699,19 @@ def check_reminders():
                 "note_id": note["id"]
             }
 
-            sent_count = send_push_to_all(payload)
+            delivered = send_push_to_all(payload)
 
-            # Keep the reminder pending if nobody received the push.
-            # (The client-side reminder loop in app.js will fire it in-tab.)
-            if sent_count > 0:
+            # Mark as sent only when at least one push succeeds.
+            if delivered > 0:
+
                 with get_db() as conn:
-                    conn.execute("""
+                    execute(conn, """
                         UPDATE notes
                         SET reminder_sent = 1
                         WHERE id = ?
                     """, (note["id"],))
+
+                sent_count += 1
 
         except Exception:
             app.logger.exception(
@@ -591,19 +719,86 @@ def check_reminders():
                 note["id"]
             )
 
+    return {
+        "due_reminders": due_count,
+        "sent_reminders": sent_count
+    }
+
 
 # ============================================================
-# START SCHEDULER
+# PROTECTED EXTERNAL CRON ENDPOINT
+# ============================================================
+
+@app.route(
+    "/api/cron/check-reminders",
+    methods=["GET", "POST"]
+)
+def cron_check_reminders():
+
+    secret = app.config.get("CRON_SECRET")
+
+    if not secret:
+        app.logger.error("CRON_SECRET is not configured")
+
+        return error_response(
+            "Cron authentication is not configured",
+            503
+        )
+
+    authorization = request.headers.get(
+        "Authorization",
+        ""
+    )
+
+    expected = f"Bearer {secret}"
+
+    if not hmac.compare_digest(authorization, expected):
+        return error_response("Unauthorized", 401)
+
+    try:
+        result = check_reminders()
+
+        return jsonify({
+            "ok": True,
+            **result
+        })
+
+    except Exception:
+        app.logger.exception("Cron reminder check failed")
+
+        return error_response(
+            "Reminder check failed",
+            500
+        )
+
+
+# ============================================================
+# BACKGROUND SCHEDULER
 # ============================================================
 
 _scheduler = None
 
 
 def start_scheduler():
+    """
+    Keep the old background scheduler for SQLite deployments.
+
+    Do not start APScheduler on Vercel. Vercel functions are
+    serverless and cannot depend on a permanently running process.
+    """
+
     global _scheduler
+
+    if USE_POSTGRES:
+        app.logger.info(
+            "PostgreSQL mode detected. Background scheduler disabled."
+        )
+        return None
 
     if _scheduler is not None:
         return _scheduler
+
+    from apscheduler.schedulers.background import BackgroundScheduler
 
     scheduler = BackgroundScheduler(
         timezone=app.config["TIMEZONE"]
